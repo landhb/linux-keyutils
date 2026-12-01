@@ -155,8 +155,9 @@ impl KeyRing {
 
     /// Obtain a list of the keys/keyrings linked to this keyring.
     ///
-    /// This method allocates, but you can provide a maximum number of entries
-    /// to read. Each returned entry is 4 bytes.
+    /// This method allocates room for at most `max` entries (4 bytes each). If the
+    /// keyring has more links than that, nothing is read and
+    /// [KeyError::BufferTooSmall] is returned; call again with a larger `max`.
     ///
     /// The keyring must either grant the caller read permission, or grant
     /// the caller search permission.
@@ -164,20 +165,25 @@ impl KeyRing {
         // Allocate the requested capacity
         let mut buffer = Vec::<KeySerialId>::with_capacity(max);
 
-        // Perform the read
+        // Perform the read. The buffer length is in bytes.
+        let entry = core::mem::size_of::<KeySerialId>();
         let len = ffi::keyctl!(
             KeyCtlOperation::Read,
             self.id.as_raw_id() as libc::c_ulong,
             buffer.as_mut_ptr() as _,
-            (buffer.capacity() * core::mem::size_of::<KeySerialId>()) as _
+            (buffer.capacity() * entry) as _
         )? as usize;
 
-        // The len is the actual size of the ring, not the consumed buffer.
-        let kernel_len = len / core::mem::size_of::<KeySerialId>();
+        // The kernel returns the keyring's full size, and copies nothing at all
+        // when that doesn't fit, so a larger result means the buffer is still
+        // uninitialized.
+        if len > buffer.capacity() * entry {
+            return Err(KeyError::BufferTooSmall);
+        }
 
-        // Set the size of the results
+        // SAFETY: the result fit, so the kernel initialized `len / entry` IDs.
         unsafe {
-            buffer.set_len(kernel_len.min(max));
+            buffer.set_len(len / entry);
         }
 
         // Remap the results to complete keys
@@ -528,19 +534,89 @@ mod test {
     }
 
     #[test]
-    fn get_linked_maximum() {
-        // Ensure a ring that is definitely filled with at least the thread ring link.
+    fn get_links_buffer_too_small() {
+        // The thread keyring is fresh for each test thread, so it holds only what we add.
         let ring = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
-        assert!(ring.id.as_raw_id() > 0);
-        let _key0 = ring.add_key("test_read_key0", b"test").unwrap();
+        let keys: Vec<Key> = (0..3)
+            .map(|i| {
+                ring.add_key(&alloc::format!("links_small{i}"), b"x")
+                    .unwrap()
+            })
+            .collect();
 
-        // We must not get any items if we did not request them.
-        let items = ring.get_links(0).unwrap();
-        assert_eq!(items.len(), 0);
+        // Too small: the kernel copies nothing, so we must not return entries.
+        assert_eq!(ring.get_links(0).unwrap_err(), KeyError::BufferTooSmall);
+        assert_eq!(ring.get_links(1).unwrap_err(), KeyError::BufferTooSmall);
+        assert_eq!(ring.get_links(2).unwrap_err(), KeyError::BufferTooSmall);
 
-        // The first link we read might not be a linked item, we skip it.
-        let items = ring.get_links(1).unwrap();
-        assert!(items.len() <= 1);
-        assert!(items.capacity() >= 1);
+        // Exactly enough, and more than enough
+        for max in [3, 200] {
+            let items = ring.get_links(max).unwrap();
+            assert_eq!(items.len(), 3);
+            for key in &keys {
+                assert!(items.contains(key));
+            }
+        }
+    }
+
+    #[test]
+    fn get_links_empty() {
+        let ring = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
+        ring.clear().unwrap();
+        assert_eq!(ring.get_links(0).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn read_to_vec_keyring() {
+        // Reading a keyring as a key gives its link IDs.
+        let ring = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
+        let keys: Vec<Key> = (0..3)
+            .map(|i| ring.add_key(&alloc::format!("read_ring{i}"), b"x").unwrap())
+            .collect();
+        let raw = Key::from_id(ring.id).read_to_vec().unwrap();
+        assert_eq!(raw.len(), 3 * core::mem::size_of::<KeySerialId>());
+        for key in &keys {
+            let id = key.get_id().as_raw_id().to_ne_bytes();
+            assert!(raw.chunks(4).any(|c| c == id));
+        }
+    }
+
+    // A keyring larger than read_to_vec's buffer (65536 bytes = 16384
+    // links). Unprivileged users may only hold 200 keys, and trying would use
+    // up the quota other tests share (keys are freed lazily), so this only runs
+    // as root and passes otherwise.
+    #[test]
+    fn read_to_vec_large_keyring() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let ring = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
+        let n = 16_500;
+        for i in 0..n {
+            ring.add_key(&alloc::format!("large{i}"), b"x").unwrap();
+        }
+        assert_eq!(
+            Key::from_id(ring.id).read_to_vec().unwrap_err(),
+            KeyError::BufferTooSmall
+        );
+        assert_eq!(ring.get_links(n).unwrap().len(), n);
+        assert_eq!(ring.get_links(n - 1).unwrap_err(), KeyError::BufferTooSmall);
+        ring.clear().unwrap();
+    }
+
+    #[test]
+    fn metadata_long_description() {
+        let ring = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
+
+        // Fits the 4096-byte describe buffer along with "type;uid;gid;perm;"
+        let desc = "d".repeat(4000);
+        let key = ring.add_key(&desc, b"x").unwrap();
+        assert_eq!(key.metadata().unwrap().get_description(), desc);
+
+        // The longest description the kernel allows (4095 bytes) doesn't fit
+        // once the prefix is added: an error, not a panic.
+        let desc = "e".repeat(4095);
+        let key = ring.add_key(&desc, b"x").unwrap();
+        assert_eq!(key.metadata().unwrap_err(), KeyError::BufferTooSmall);
     }
 }

@@ -29,8 +29,8 @@ impl FromStr for Metadata {
     /// In the above, type and description are strings, uid and gid are
     /// decimal strings, and perm is a hexadecimal permissions mask.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Begin parsing
-        let mut iter = s.split(';');
+        // Begin parsing. The description is last and may itself contain ';'.
+        let mut iter = s.splitn(5, ';');
 
         // Parse type into KeyType
         let ktype: KeyType = iter
@@ -74,7 +74,7 @@ impl Metadata {
     /// Internal method to derive information from an
     /// arbitrary node based on ID alone.
     pub(crate) fn from_id(id: KeySerialId) -> Result<Self, KeyError> {
-        let mut result = alloc::vec![0u8; 512];
+        let mut result = alloc::vec![0u8; 4096];
 
         // Obtain the description from the kernel
         let len = ffi::keyctl!(
@@ -83,6 +83,12 @@ impl Metadata {
             result.as_mut_ptr() as _,
             result.len() as _
         )? as usize;
+
+        // The kernel returns the description's full size and copies nothing
+        // when it doesn't fit.
+        if len > result.len() {
+            return Err(KeyError::BufferTooSmall);
+        }
 
         // Construct the CStr first to remove the null terminator
         let cs = CStr::from_bytes_with_nul(&result[..len]).or(Err(KeyError::InvalidDescription))?;

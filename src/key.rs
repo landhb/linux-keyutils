@@ -60,8 +60,11 @@ impl Key {
 
     /// Read the payload data of a key into a provided mutable slice.
     ///
-    /// The returned usize is the size of the key in bytes. The buffer is filled as much as
-    /// possible. If the buffer is too small for the key, the bytes have an unspecified value.
+    /// The returned usize is the full size of the key's payload in bytes, which can be
+    /// larger than the buffer. Only when it is no larger than `buffer.len()` does the
+    /// buffer hold the payload (in its first `len` bytes). If the buffer is too small,
+    /// its contents are unspecified: current kernels leave it untouched, some older ones
+    /// filled it partially. Pass an empty buffer to learn the size.
     ///
     /// The key must either grant the caller read permission, or grant
     /// the caller search permission when searched for from the process
@@ -80,6 +83,9 @@ impl Key {
 
     /// Read the payload data of a key, returning a newly allocated vector.
     ///
+    /// Payloads larger than 64 KiB return [KeyError::BufferTooSmall]; use
+    /// [Key::read] with a larger buffer for those.
+    ///
     /// The key must either grant the caller read permission, or grant
     /// the caller search permission when searched for from the process
     /// keyrings (i.e., the key is possessed).
@@ -94,6 +100,12 @@ impl Key {
             buffer.as_mut_ptr() as _,
             buffer.capacity() as _
         )? as usize;
+
+        // The kernel returns the payload's full size and copies nothing when
+        // it doesn't fit (a big_key or a large keyring).
+        if len > buffer.capacity() {
+            return Err(KeyError::BufferTooSmall);
+        }
 
         // Update length
         unsafe {
@@ -171,7 +183,13 @@ impl Key {
     ///
     /// This operation cannot be used to set timeouts on revoked, expired, or
     /// negatively instantiated keys.
+    ///
+    /// The kernel takes the timeout as a 32-bit value, so `seconds` larger than
+    /// `u32::MAX` return [KeyError::InvalidArguments].
     pub fn set_timeout(&self, seconds: usize) -> Result<(), KeyError> {
+        if seconds > u32::MAX as usize {
+            return Err(KeyError::InvalidArguments);
+        }
         _ = ffi::keyctl!(
             KeyCtlOperation::SetTimeout,
             self.0.as_raw_id() as libc::c_ulong,
@@ -198,7 +216,13 @@ impl Key {
     /// will receive a `EKEYREJECTED` error when performing the search.
     ///
     /// Similar to [Key::revoke] but with a timeout.
+    ///
+    /// The kernel takes the timeout as a 32-bit value, so `seconds` larger than
+    /// `u32::MAX` return [KeyError::InvalidArguments].
     pub fn reject(&self, seconds: usize) -> Result<(), KeyError> {
+        if seconds > u32::MAX as usize {
+            return Err(KeyError::InvalidArguments);
+        }
         _ = ffi::keyctl!(
             KeyCtlOperation::Reject,
             self.0.as_raw_id() as libc::c_ulong,
@@ -378,5 +402,32 @@ mod tests {
         let mut buf = Zeroizing::new([0u8; 4096]);
         let len = key.read(&mut buf).unwrap();
         assert_eq!(len, secret.len());
+    }
+
+    // Only 64-bit targets can pass a usize larger than u32::MAX.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn test_timeout_out_of_range() {
+        let ring = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
+        let key = ring.add_key("timeout_range", b"x").unwrap();
+
+        // The kernel's timeout is 32 bits; larger values used to wrap, so
+        // 2^32 + 1 seconds became 1 second.
+        let too_big = u32::MAX as usize + 2;
+        assert_eq!(key.set_timeout(too_big), Err(KeyError::InvalidArguments));
+        assert_eq!(key.reject(too_big), Err(KeyError::InvalidArguments));
+
+        // The largest value still fits, and the key is untouched.
+        key.set_timeout(u32::MAX as usize).unwrap();
+        assert_eq!(key.read_to_vec().unwrap(), b"x");
+    }
+
+    #[test]
+    fn test_description_with_semicolons() {
+        let ring = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
+        let key = ring.add_key("app;user=alice;x", b"x").unwrap();
+        let info = key.metadata().unwrap();
+        assert_eq!(info.get_description(), "app;user=alice;x");
+        assert_eq!(info.get_type(), KeyType::User);
     }
 }
