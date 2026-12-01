@@ -29,8 +29,8 @@ impl FromStr for Metadata {
     /// In the above, type and description are strings, uid and gid are
     /// decimal strings, and perm is a hexadecimal permissions mask.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Begin parsing
-        let mut iter = s.split(';');
+        // Begin parsing. The description is last and may itself contain ';'.
+        let mut iter = s.splitn(5, ';');
 
         // Parse type into KeyType
         let ktype: KeyType = iter

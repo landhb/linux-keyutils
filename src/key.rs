@@ -183,7 +183,13 @@ impl Key {
     ///
     /// This operation cannot be used to set timeouts on revoked, expired, or
     /// negatively instantiated keys.
+    ///
+    /// The kernel takes the timeout as a 32-bit value, so `seconds` larger than
+    /// `u32::MAX` return [KeyError::InvalidArguments].
     pub fn set_timeout(&self, seconds: usize) -> Result<(), KeyError> {
+        if seconds > u32::MAX as usize {
+            return Err(KeyError::InvalidArguments);
+        }
         _ = ffi::keyctl!(
             KeyCtlOperation::SetTimeout,
             self.0.as_raw_id() as libc::c_ulong,
@@ -210,7 +216,13 @@ impl Key {
     /// will receive a `EKEYREJECTED` error when performing the search.
     ///
     /// Similar to [Key::revoke] but with a timeout.
+    ///
+    /// The kernel takes the timeout as a 32-bit value, so `seconds` larger than
+    /// `u32::MAX` return [KeyError::InvalidArguments].
     pub fn reject(&self, seconds: usize) -> Result<(), KeyError> {
+        if seconds > u32::MAX as usize {
+            return Err(KeyError::InvalidArguments);
+        }
         _ = ffi::keyctl!(
             KeyCtlOperation::Reject,
             self.0.as_raw_id() as libc::c_ulong,
@@ -390,5 +402,30 @@ mod tests {
         let mut buf = Zeroizing::new([0u8; 4096]);
         let len = key.read(&mut buf).unwrap();
         assert_eq!(len, secret.len());
+    }
+
+    #[test]
+    fn test_timeout_out_of_range() {
+        let ring = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
+        let key = ring.add_key("timeout_range", b"x").unwrap();
+
+        // The kernel's timeout is 32 bits; larger values used to wrap, so
+        // 2^32 + 1 seconds became 1 second.
+        let too_big = u32::MAX as usize + 2;
+        assert_eq!(key.set_timeout(too_big), Err(KeyError::InvalidArguments));
+        assert_eq!(key.reject(too_big), Err(KeyError::InvalidArguments));
+
+        // The largest value still fits, and the key is untouched.
+        key.set_timeout(u32::MAX as usize).unwrap();
+        assert_eq!(key.read_to_vec().unwrap(), b"x");
+    }
+
+    #[test]
+    fn test_description_with_semicolons() {
+        let ring = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
+        let key = ring.add_key("app;user=alice;x", b"x").unwrap();
+        let info = key.metadata().unwrap();
+        assert_eq!(info.get_description(), "app;user=alice;x");
+        assert_eq!(info.get_type(), KeyType::User);
     }
 }
