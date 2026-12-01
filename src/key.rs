@@ -404,7 +404,9 @@ mod tests {
         assert_eq!(len, secret.len());
     }
 
+    // Only 64-bit targets can pass a usize larger than u32::MAX.
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn test_timeout_out_of_range() {
         let ring = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
         let key = ring.add_key("timeout_range", b"x").unwrap();
