@@ -63,6 +63,10 @@ pub enum KeyError {
     // binary. I.e. keyutils utilities are not installed.
     MissingFileOrDirectory,
 
+    /// The provided buffer is too small for the result. Nothing was read;
+    /// retry with a larger buffer.
+    BufferTooSmall,
+
     /// Unknown - catch all, return this instead of panicing
     Unknown(i32),
 }

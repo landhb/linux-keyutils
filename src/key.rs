@@ -60,8 +60,11 @@ impl Key {
 
     /// Read the payload data of a key into a provided mutable slice.
     ///
-    /// The returned usize is the size of the key in bytes. The buffer is filled as much as
-    /// possible. If the buffer is too small for the key, the bytes have an unspecified value.
+    /// The returned usize is the full size of the key's payload in bytes, which can be
+    /// larger than the buffer. Only when it is no larger than `buffer.len()` does the
+    /// buffer hold the payload (in its first `len` bytes). If the buffer is too small,
+    /// its contents are unspecified: current kernels leave it untouched, some older ones
+    /// filled it partially. Pass an empty buffer to learn the size.
     ///
     /// The key must either grant the caller read permission, or grant
     /// the caller search permission when searched for from the process
@@ -80,6 +83,9 @@ impl Key {
 
     /// Read the payload data of a key, returning a newly allocated vector.
     ///
+    /// Payloads larger than 64 KiB return [KeyError::BufferTooSmall]; use
+    /// [Key::read] with a larger buffer for those.
+    ///
     /// The key must either grant the caller read permission, or grant
     /// the caller search permission when searched for from the process
     /// keyrings (i.e., the key is possessed).
@@ -94,6 +100,12 @@ impl Key {
             buffer.as_mut_ptr() as _,
             buffer.capacity() as _
         )? as usize;
+
+        // The kernel returns the payload's full size and copies nothing when
+        // it doesn't fit (a big_key or a large keyring).
+        if len > buffer.capacity() {
+            return Err(KeyError::BufferTooSmall);
+        }
 
         // Update length
         unsafe {
