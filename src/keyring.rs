@@ -16,6 +16,11 @@ impl KeyRing {
         Self { id }
     }
 
+    /// Obtain a copy of the ID of this keyring
+    pub fn get_id(&self) -> KeySerialId {
+        self.id
+    }
+
     /// Obtain a KeyRing from its special identifier.
     ///
     /// If the create argument is true, then this method will attempt
@@ -120,6 +125,34 @@ impl KeyRing {
             callout.map(|c| c.as_ref()),
         )?;
         Ok(Key::from_id(id))
+    }
+
+    /// Attempts to find a keyring with a description that matches the
+    /// specified description. If such a keyring could not be found, then
+    /// it is optionally created.
+    ///
+    /// This is [KeyRing::request_key] for keys of type `keyring` instead of
+    /// `user`: if the keyring is found or created, it is attached to this
+    /// keyring and returned.
+    ///
+    /// If the keyring is not found and callout info is empty then the call
+    /// fails with the error ENOKEY.
+    ///
+    /// If the keyring is not found and callout info is not empty, then the
+    /// kernel attempts to invoke a user-space program to instantiate the
+    /// keyring.
+    pub fn request_keyring<D: AsRef<str> + ?Sized, C: AsRef<str> + ?Sized>(
+        &self,
+        description: &D,
+        callout: Option<&C>,
+    ) -> Result<KeyRing, KeyError> {
+        let id = ffi::request_key(
+            KeyType::KeyRing,
+            self.id.as_raw_id() as libc::c_ulong,
+            description.as_ref(),
+            callout.map(|c| c.as_ref()),
+        )?;
+        Ok(KeyRing::from_id(id))
     }
 
     /// Search for a key in the keyring tree, starting with this keyring as the head,
@@ -414,6 +447,51 @@ mod test {
 
         // Invalidate the key
         key.invalidate().unwrap();
+    }
+
+    #[test]
+    fn test_request_existing_keyring() {
+        let sess = KeyRing::from_special_id(KeyRingIdentifier::Session, false).unwrap();
+
+        // Create a named keyring in the session keyring
+        let id = ffi::add_key(
+            KeyType::KeyRing,
+            sess.id.as_raw_id() as libc::c_ulong,
+            "test_request_keyring",
+            None,
+        )
+        .unwrap();
+        let ring = KeyRing::from_id(id);
+
+        // Request should find it and link it into the thread keyring
+        let thread = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
+        let result = thread
+            .request_keyring("test_request_keyring", None::<&str>)
+            .unwrap();
+
+        // Assert that the ID is the same
+        assert_eq!(ring, result);
+        assert_eq!(result.get_id(), id);
+        assert_eq!(result.metadata().unwrap().get_type(), KeyType::KeyRing);
+
+        // A user key is not a keyring: requesting it as one must fail
+        let key = sess.add_key("test_request_keyring_user", b"data").unwrap();
+        let result = thread.request_keyring("test_request_keyring_user", None::<&str>);
+        assert_eq!(result.unwrap_err(), KeyError::KeyDoesNotExist);
+
+        // Invalidate the key and the keyring
+        key.invalidate().unwrap();
+        Key::from_id(id).invalidate().unwrap();
+    }
+
+    #[test]
+    fn test_request_non_existing_keyring() {
+        let ring = KeyRing::from_special_id(KeyRingIdentifier::Session, false).unwrap();
+
+        let result = ring.request_keyring("test_request_keyring_no_exist", None::<&str>);
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), KeyError::KeyDoesNotExist);
     }
 
     #[test]
