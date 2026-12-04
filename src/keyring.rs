@@ -16,6 +16,11 @@ impl KeyRing {
         Self { id }
     }
 
+    /// Obtain a copy of the ID of this keyring
+    pub fn get_id(&self) -> KeySerialId {
+        self.id
+    }
+
     /// Obtain a KeyRing from its special identifier.
     ///
     /// If the create argument is true, then this method will attempt
@@ -466,6 +471,7 @@ mod test {
 
         // Assert that the ID is the same
         assert_eq!(ring, result);
+        assert_eq!(result.get_id(), id);
         assert_eq!(result.metadata().unwrap().get_type(), KeyType::KeyRing);
 
         // A user key is not a keyring: requesting it as one must fail
