@@ -314,8 +314,8 @@ mod tests {
     fn test_metadata() {
         let secret = "Test Data";
 
-        // Obtain the default User keyring
-        let ring = KeyRing::from_special_id(KeyRingIdentifier::Session, false).unwrap();
+        // Use this test thread's own keyring, not the shared session keyring
+        let ring = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
 
         // Create the key
         let key = ring.add_key("my-info-key", secret).unwrap();
@@ -336,8 +336,8 @@ mod tests {
     fn test_read_into_vec() {
         let secret = "Test Data";
 
-        // Obtain the default User keyring
-        let ring = KeyRing::from_special_id(KeyRingIdentifier::Session, false).unwrap();
+        // Use this test thread's own keyring, not the shared session keyring
+        let ring = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
 
         // Create the key
         let key = ring.add_key("vec-read-key", secret).unwrap();
@@ -352,8 +352,8 @@ mod tests {
     fn test_user_keyring_add_key() {
         let secret = "Test Data";
 
-        // Obtain the default User keyring
-        let ring = KeyRing::from_special_id(KeyRingIdentifier::Session, false).unwrap();
+        // Use this test thread's own keyring, not the shared session keyring
+        let ring = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
 
         // Create the key
         let key = ring.add_key("my-super-secret-test-key", secret).unwrap();
