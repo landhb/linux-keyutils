@@ -100,6 +100,29 @@ impl KeyRing {
         Ok(Key::from_id(id))
     }
 
+    /// Creates a new, empty keyring with the given description and links it
+    /// into this keyring.
+    ///
+    /// Keyrings are never updated in place: if this keyring already links a
+    /// keyring with the same description, a new keyring (with a different ID)
+    /// is created and displaces that link. The displaced keyring is destroyed
+    /// once nothing else links to it.
+    ///
+    /// The caller must have write permission on this keyring. A named keyring
+    /// can later be found with [KeyRing::request_keyring].
+    pub fn add_keyring<D: AsRef<str> + ?Sized>(
+        &self,
+        description: &D,
+    ) -> Result<KeyRing, KeyError> {
+        let id = ffi::add_key(
+            KeyType::KeyRing,
+            self.id.as_raw_id() as libc::c_ulong,
+            description.as_ref(),
+            None,
+        )?;
+        Ok(KeyRing::from_id(id))
+    }
+
     /// Attempts to find a key of the given type with a description that
     /// matches the specified description. If such a key could not be found,
     /// then the key is optionally created.
@@ -344,6 +367,37 @@ mod test {
     use crate::{KeyPermissionsBuilder, Permission};
 
     #[test]
+    fn test_add_keyring() {
+        let thread = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
+
+        // A new, empty keyring with our description, linked into the parent
+        let ring = thread.add_keyring("test_add_keyring").unwrap();
+        let info = ring.metadata().unwrap();
+        assert_eq!(info.get_type(), KeyType::KeyRing);
+        assert_eq!(info.get_description(), "test_add_keyring");
+        assert_eq!(ring.get_links(10).unwrap().len(), 0);
+        assert!(thread.get_links(10).unwrap().contains(&ring));
+
+        // It holds keys like any other keyring
+        let key = ring.add_key("test_add_keyring_key", b"x").unwrap();
+        assert!(ring.get_links(10).unwrap().contains(&key));
+
+        // The same description again makes a new keyring that displaces the
+        // first one's link instead of reusing it
+        let again = thread.add_keyring("test_add_keyring").unwrap();
+        assert_ne!(again.get_id(), ring.get_id());
+        let links = thread.get_links(10).unwrap();
+        assert!(links.contains(&again));
+        assert!(!links.contains(&ring));
+
+        // An empty description is rejected
+        assert_eq!(
+            thread.add_keyring("").unwrap_err(),
+            KeyError::InvalidArguments
+        );
+    }
+
+    #[test]
     fn test_from_special_id() {
         // Test that a keyring that normally doesn't exist by default is
         // created when called.
@@ -382,9 +436,8 @@ mod test {
 
     #[test]
     fn test_search_existing_key() {
-        // Test that a keyring that normally doesn't exist by default is
-        // created when called.
-        let ring = KeyRing::from_special_id(KeyRingIdentifier::Session, false).unwrap();
+        // Use this test thread's own keyring, not the shared session keyring
+        let ring = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
         let key = ring.add_key("test_search", b"data").unwrap();
 
         // Ensure we have search permission on the key
@@ -451,17 +504,11 @@ mod test {
 
     #[test]
     fn test_request_existing_keyring() {
-        let sess = KeyRing::from_special_id(KeyRingIdentifier::Session, false).unwrap();
-
-        // Create a named keyring in the session keyring
-        let id = ffi::add_key(
-            KeyType::KeyRing,
-            sess.id.as_raw_id() as libc::c_ulong,
-            "test_request_keyring",
-            None,
-        )
-        .unwrap();
-        let ring = KeyRing::from_id(id);
+        // Create a named keyring in the process keyring, which request_key
+        // searches along with the thread and session keyrings
+        let process = KeyRing::from_special_id(KeyRingIdentifier::Process, true).unwrap();
+        let ring = process.add_keyring("test_request_keyring").unwrap();
+        let id = ring.get_id();
 
         // Request should find it and link it into the thread keyring
         let thread = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
@@ -475,7 +522,9 @@ mod test {
         assert_eq!(result.metadata().unwrap().get_type(), KeyType::KeyRing);
 
         // A user key is not a keyring: requesting it as one must fail
-        let key = sess.add_key("test_request_keyring_user", b"data").unwrap();
+        let key = thread
+            .add_key("test_request_keyring_user", b"data")
+            .unwrap();
         let result = thread.request_keyring("test_request_keyring_user", None::<&str>);
         assert_eq!(result.unwrap_err(), KeyError::KeyDoesNotExist);
 
@@ -510,84 +559,95 @@ mod test {
 
     #[test]
     fn test_link_unlink_keyrings() {
-        // Get a couple of unlinked keyrings to test
-        let sess = KeyRing::from_special_id(KeyRingIdentifier::Session, false).unwrap();
-        assert!(sess.id.as_raw_id() > 0);
+        // Get a couple of unlinked keyrings to test. Every thread keyring has
+        // the same description, so link into a keyring of this test's own:
+        // in a shared one, another test's thread keyring would displace ours.
+        // It lives in the process keyring (inside the thread keyring, linking
+        // the thread keyring into it would be a cycle) and goes away when the
+        // test process exits.
+        let process = KeyRing::from_special_id(KeyRingIdentifier::Process, true).unwrap();
+        let parent = process.add_keyring("test_link_unlink_keyrings").unwrap();
         let thread = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
         assert!(thread.id.as_raw_id() > 0);
 
         // Assert that the keyrings are not linked
-        let items = sess.get_links(200).unwrap();
+        let items = parent.get_links(200).unwrap();
         assert!(!items.contains(&thread));
 
         // Link the keyrings
-        let _ = sess.link_keyring(thread).unwrap();
+        parent.link_keyring(thread).unwrap();
 
         // Assert that the keyrings are now linked
-        let items = sess.get_links(200).unwrap();
+        let items = parent.get_links(200).unwrap();
         assert!(items.contains(&thread));
 
         // Unlink the keyrings
-        let _ = sess.unlink_keyring(thread).unwrap();
+        parent.unlink_keyring(thread).unwrap();
 
         // Assert that the keyrings are unlinked again
-        let items = sess.get_links(200).unwrap();
+        let items = parent.get_links(200).unwrap();
         assert!(!items.contains(&thread));
     }
 
     #[test]
     fn test_link_unlink_keyrings_with_id() {
-        // Get a couple of unlinked keyrings to test
-        let sess = KeyRing::from_special_id(KeyRingIdentifier::Session, false).unwrap();
-        assert!(sess.id.as_raw_id() > 0);
+        // Get a couple of unlinked keyrings to test (see
+        // test_link_unlink_keyrings for why the parent is this test's own)
+        let process = KeyRing::from_special_id(KeyRingIdentifier::Process, true).unwrap();
+        let parent = process
+            .add_keyring("test_link_unlink_keyrings_with_id")
+            .unwrap();
         let thread = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
         assert!(thread.id.as_raw_id() > 0);
 
         // Assert that the keyrings are not linked
-        let items = sess.get_links(200).unwrap();
+        let items = parent.get_links(200).unwrap();
         assert!(!items.contains(&thread));
 
         // Link the keyrings
-        let _ = sess.link_keyring_id(KeyRingIdentifier::Thread).unwrap();
+        parent.link_keyring_id(KeyRingIdentifier::Thread).unwrap();
 
         // Assert that the keyrings are now linked
-        let items = sess.get_links(200).unwrap();
+        let items = parent.get_links(200).unwrap();
         assert!(items.contains(&thread));
 
         // Unlink the keyrings
-        let _ = sess.unlink_keyring_id(KeyRingIdentifier::Thread).unwrap();
+        parent.unlink_keyring_id(KeyRingIdentifier::Thread).unwrap();
 
         // Assert that the keyrings are unlinked again
-        let items = sess.get_links(200).unwrap();
+        let items = parent.get_links(200).unwrap();
         assert!(!items.contains(&thread));
     }
 
     #[test]
     fn test_linking_nonexistent_keyrings() {
-        // Get existent keyring
-        let sess = KeyRing::from_special_id(KeyRingIdentifier::Session, false).unwrap();
-        assert!(sess.id.as_raw_id() > 0);
+        // Get existent keyring (this test's own, see test_link_unlink_keyrings)
+        let process = KeyRing::from_special_id(KeyRingIdentifier::Process, true).unwrap();
+        let parent = process
+            .add_keyring("test_linking_nonexistent_keyrings")
+            .unwrap();
 
         // Test that the target keyring doesn't exist
         let thread = KeyRing::from_special_id(KeyRingIdentifier::Thread, false);
         assert!(matches!(thread, Err(KeyError::KeyDoesNotExist)));
 
         // Unlinking a non-existent keyring
-        let result = sess.unlink_keyring_id(KeyRingIdentifier::Thread);
+        let result = parent.unlink_keyring_id(KeyRingIdentifier::Thread);
         assert!(matches!(result, Err(KeyError::KeyDoesNotExist)));
 
         // Linking a non-existent keyring
-        sess.link_keyring_id(KeyRingIdentifier::Thread).unwrap();
+        parent.link_keyring_id(KeyRingIdentifier::Thread).unwrap();
 
         // After attempting to link the special keyring, it will have been created
-        let sess = KeyRing::from_special_id(KeyRingIdentifier::Thread, false).unwrap();
-        assert!(sess.id.as_raw_id() > 0);
+        let thread = KeyRing::from_special_id(KeyRingIdentifier::Thread, false).unwrap();
+        assert!(thread.id.as_raw_id() > 0);
+        assert!(parent.get_links(200).unwrap().contains(&thread));
     }
 
     #[test]
     fn test_get_linked_items() {
-        // Test that a keyring that should already exist is returned
-        let ring = KeyRing::from_special_id(KeyRingIdentifier::Session, false).unwrap();
+        // Use this test thread's own keyring, not the shared session keyring
+        let ring = KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap();
         assert!(ring.id.as_raw_id() > 0);
 
         // Add the key
@@ -597,7 +657,7 @@ mod test {
         let items = ring.get_links(200).unwrap();
 
         // Assert that the key is in the ring
-        assert!(items.len() > 0);
+        assert!(!items.is_empty());
         assert!(items.contains(&key));
 
         // Use the alternate reference to the key
